@@ -1,0 +1,217 @@
+asyncapi: '3.1.0'
+info:
+  title: Cover Generator <=> Vacancies Contract
+  version: 1.0.0
+  description: Контракт между Cover Generator и Vacancies.
+defaultContentType: application/json
+servers:
+  rabbitmq:
+    host: rabbitmq:5672
+    protocol: amqp
+    protocolVersion: 0-9-1
+    description: 'RabbitMQ внутри Docker-сети проекта'
+channels:
+  vacanciesQueue:
+    address: vacancies_queue
+    title: Очередь команд Vacancies
+    description: Cover Generator публикует type=get_id в default exchange с routing key vacancies_queue; Vacancies обрабатывает запрос тем же consumer, что и запросы Gateway.
+    messages:
+      getVacancyById:
+        $ref: '#/components/messages/GetVacancyById'
+    bindings:
+      amqp:
+        is: queue
+        queue:
+          name: vacancies_queue
+          durable: true
+          exclusive: false
+          autoDelete: false
+          vhost: /
+        bindingVersion: 0.3.0
+        x-rabbitmq-queue-arguments:
+          x-queue-type: quorum
+  coverGeneratorVacancyReply:
+    address:
+    title: Временная RPC-очередь Cover Generator
+    description: Эксклюзивная временная очередь, создаваемая Cover Generator. Её имя передаётся Vacancies в AMQP reply_to.
+    messages:
+      getVacancyByIdResult:
+        $ref: '#/components/messages/GetVacancyByIdResult'
+operations:
+  coverGeneratorRequestsVacancyById:
+    action: send
+    title: Cover Generator запрашивает вакансию по ID
+    summary: Отправить команду get_id для получения данных вакансии
+    channel:
+      $ref: '#/channels/vacanciesQueue'
+    messages:
+    - $ref: '#/channels/vacanciesQueue/messages/getVacancyById'
+    description: 'Перед генерацией письма Cover Generator отправляет {type: get_id, id: vacancy_id}, устанавливает reply_to и correlation_id.'
+    bindings:
+      amqp:
+        deliveryMode: 2
+        bindingVersion: 0.3.0
+    reply:
+      address:
+        description: Имя временной reply queue берётся из AMQP reply_to входящего запроса
+        location: $message.header#/reply_to
+      channel:
+        $ref: '#/channels/coverGeneratorVacancyReply'
+      messages:
+      - $ref: '#/channels/coverGeneratorVacancyReply/messages/getVacancyByIdResult'
+  vacanciesReceivesCoverGeneratorLookup:
+    action: receive
+    title: Vacancies получает внутренний запрос Cover Generator
+    summary: Принять get_id из общей vacancies_queue
+    channel:
+      $ref: '#/channels/vacanciesQueue'
+    messages:
+    - $ref: '#/channels/vacanciesQueue/messages/getVacancyById'
+    description: Запрос обрабатывается существующим process_vacancy_request; отдельной очереди для Cover Generator нет
+    bindings:
+      amqp:
+        ack: true
+        bindingVersion: 0.3.0
+  vacanciesRepliesToCoverGenerator:
+    action: send
+    title: Vacancies отправляет результат Cover Generator
+    summary: Опубликовать данные найденной вакансии или ошибку в reply queue Cover Generator
+    channel:
+      $ref: '#/channels/coverGeneratorVacancyReply'
+    messages:
+    - $ref: '#/channels/coverGeneratorVacancyReply/messages/getVacancyByIdResult'
+    description: Vacancies использует reply_to из запроса и копирует исходный correlation_id
+    bindings:
+      amqp:
+        deliveryMode: 2
+        bindingVersion: 0.3.0
+  coverGeneratorReceivesVacancyResult:
+    action: receive
+    title: Cover Generator получает данные вакансии
+    summary: Принять RPC-ответ и сопоставить его по correlation_id
+    channel:
+      $ref: '#/channels/coverGeneratorVacancyReply'
+    messages:
+    - $ref: '#/channels/coverGeneratorVacancyReply/messages/getVacancyByIdResult'
+    description: Cover Generator разбирает JSON; при успехе преобразует массив [id, name, description, yoe] в объект для дальнейшей генерации
+    bindings:
+      amqp:
+        ack: true
+        bindingVersion: 0.3.0
+components:
+  correlationIds:
+    amqpCorrelationId:
+      description: UUID в AMQP correlation_id. Cover Generator генерирует его; Vacancies копирует значение в ответ.
+      location: $message.header#/correlation_id
+  schemas:
+    VacancyTuple:
+      type: array
+      description: 'Текущий формат ответа get_vacancy_by_id: [id, name, description, yoe]; после JSON-сериализации SQLite tuple становится массивом.'
+      minItems: 4
+      maxItems: 4
+      items:
+      - type: integer
+      - type: string
+      - type: string
+      - type: integer
+      additionalItems: false
+    RpcError:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - message
+      properties:
+        status:
+          type: string
+          enum:
+          - error
+        message:
+          type: string
+    GetVacancyByIdRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - type
+      - id
+      properties:
+        type:
+          type: string
+          enum:
+          - get_id
+        id:
+          type: integer
+          minimum: 1
+    GetVacancyByIdSuccess:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - vacancies
+      properties:
+        status:
+          type: string
+          enum:
+          - success
+        vacancies:
+          $ref: '#/components/schemas/VacancyTuple'
+    GetVacancyByIdResult:
+      oneOf:
+      - $ref: '#/components/schemas/GetVacancyByIdSuccess'
+      - $ref: '#/components/schemas/RpcError'
+  messages:
+    GetVacancyById:
+      name: GetVacancyById
+      title: Запрос данных вакансии по ID
+      contentType: application/json
+      correlationId:
+        $ref: '#/components/correlationIds/amqpCorrelationId'
+      payload:
+        $ref: '#/components/schemas/GetVacancyByIdRequest'
+      examples:
+      - name: example
+        payload:
+          type: get_id
+          id: 1
+    GetVacancyByIdResult:
+      name: GetVacancyByIdResult
+      title: Данные вакансии или ошибка
+      contentType: application/json
+      correlationId:
+        $ref: '#/components/correlationIds/amqpCorrelationId'
+      payload:
+        $ref: '#/components/schemas/GetVacancyByIdResult'
+      examples:
+      - name: example
+        payload:
+          status: success
+          vacancies:
+          - 1
+          - Senior Backend Developer
+          - Разработка серверных приложений на Python
+          - 5
+x-services:
+  CoverGenerator:
+    description: Потребитель пользовательского запроса на генерацию письма и RPC-клиент сервиса Vacancies
+    operations:
+    - $ref: '#/operations/coverGeneratorRequestsVacancyById'
+    - $ref: '#/operations/coverGeneratorReceivesVacancyResult'
+    x-actions:
+    - validate-vacancy-id:
+        description: Проверяет, что vacancy_id является положительным целым числом
+    - send-vacancy-lookup:
+        description: 'Публикует команду {type: get_id, id: vacancy_id} в vacancies_queue, указывая собственную reply queue и UUID correlation_id.'
+    - normalize-vacancy-result:
+        description: При status=success преобразует массив vacancies в объект с полями id, name, description, yoe; при status=error пробрасывает ошибку в генерацию
+  Vacancies:
+    description: Сервис хранения и выдачи вакансий. Обрабатывает внутренний запрос так же, как запрос Gateway
+    operations:
+    - $ref: '#/operations/vacanciesReceivesCoverGeneratorLookup'
+    - $ref: '#/operations/vacanciesRepliesToCoverGenerator'
+    x-actions:
+    - lookup-vacancy-in-sqlite:
+        description: Вызывает get_vacancy_by_id по значению id
+    - build-vacancy-response:
+        description: 'При наличии строки возвращает {status: success, vacancies: [id, name, description, yoe]}; иначе {status: error, message: Vacancy not found}.'
+    - reply-to-caller:
+        description: Отправляет ответ по routing key из reply_to, сохраняя correlation_id запроса

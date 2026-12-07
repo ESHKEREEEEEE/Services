@@ -6,7 +6,6 @@ from conftest import CoverRpcClient
 #Проверка успешной генерации сопроводительного письма
 @pytest.mark.asyncio
 async def test_generate_cover_letter_success(cover_rpc_client: CoverRpcClient, init_vacancy_db):
-    # init_vacancy_db fixture is automatically invoked and provides vacancy data
     payload = {
         "user_id": 1,
         "vacancy_id": 1
