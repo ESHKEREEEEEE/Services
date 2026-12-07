@@ -1,0 +1,217 @@
+asyncapi: '3.1.0'
+info:
+  title: Gateway <=> Cover Generator Contract
+  version: 1.0.0
+  description: Контракт RabbitMQ между Gateway и Cover Generator
+defaultContentType: application/json
+servers:
+  rabbitmq:
+    host: rabbitmq:5672
+    protocol: amqp
+    protocolVersion: 0-9-1
+    description: 'RabbitMQ внутри Docker-сети проекта'
+channels:
+  coverGeneratorQueue:
+    address: cover_generator_queue
+    title: Очередь запросов генерации писем
+    description: Gateway публикует запросы в default exchange с routing key cover_generator_queue
+    messages:
+      generateCoverLetter:
+        $ref: '#/components/messages/GenerateCoverLetter'
+    bindings:
+      amqp:
+        is: queue
+        queue:
+          name: cover_generator_queue
+          durable: true
+          exclusive: false
+          autoDelete: false
+          vhost: /
+        bindingVersion: 0.3.0
+        x-rabbitmq-queue-arguments:
+          x-queue-type: quorum
+  gatewayCoverReply:
+    address:
+    title: Временная RPC-очередь Gateway для писем
+    description: Эксклюзивная временная очередь Gateway. Её имя передаётся Cover Generator в AMQP reply_to.
+    messages:
+      generateCoverLetterResult:
+        $ref: '#/components/messages/GenerateCoverLetterResult'
+operations:
+  gatewayRequestsCoverLetter:
+    action: send
+    title: Gateway запрашивает сопроводительное письмо
+    summary: Отправить user_id и vacancy_id для генерации письма
+    channel:
+      $ref: '#/channels/coverGeneratorQueue'
+    messages:
+    - $ref: '#/channels/coverGeneratorQueue/messages/generateCoverLetter'
+    description: Gateway также передаёт type=get, хотя Cover Generator не использует это поле при выборе обработчика
+    bindings:
+      amqp:
+        deliveryMode: 2
+        bindingVersion: 0.3.0
+    reply:
+      address:
+        description: Имя временной reply queue берётся из AMQP reply_to входящего запроса
+        location: $message.header#/reply_to
+      channel:
+        $ref: '#/channels/gatewayCoverReply'
+      messages:
+      - $ref: '#/channels/gatewayCoverReply/messages/generateCoverLetterResult'
+  coverGeneratorReceivesRequest:
+    action: receive
+    title: Cover Generator получает запрос на генерацию
+    summary: Принять запрос из cover_generator_queue
+    channel:
+      $ref: '#/channels/coverGeneratorQueue'
+    messages:
+    - $ref: '#/channels/coverGeneratorQueue/messages/generateCoverLetter'
+    description: При отсутствии user_id или vacancy_id сервис возвращает статус error
+    bindings:
+      amqp:
+        ack: true
+        bindingVersion: 0.3.0
+  coverGeneratorRepliesToGateway:
+    action: send
+    title: Cover Generator отправляет результат генерации
+    summary: Опубликовать успешный текст письма или ошибку в reply queue Gateway
+    channel:
+      $ref: '#/channels/gatewayCoverReply'
+    messages:
+    - $ref: '#/channels/gatewayCoverReply/messages/generateCoverLetterResult'
+    description: Ответ публикуется по адресу reply_to исходного запроса и содержит тот же correlation_id
+    bindings:
+      amqp:
+        deliveryMode: 2
+        bindingVersion: 0.3.0
+  gatewayReceivesCoverLetterResult:
+    action: receive
+    title: Gateway получает результат генерации
+    summary: Принять результат, сопоставить по correlation_id и вернуть HTTP-клиенту
+    channel:
+      $ref: '#/channels/gatewayCoverReply'
+    messages:
+    - $ref: '#/channels/gatewayCoverReply/messages/generateCoverLetterResult'
+    description: Gateway ожидает RPC-ответ; таймаут HTTP-обработчика настроен на 6000 секунд (специально слишком много)
+    bindings:
+      amqp:
+        ack: true
+        bindingVersion: 0.3.0
+components:
+  correlationIds:
+    amqpCorrelationId:
+      description: UUID в AMQP correlation_id. Gateway генерирует значение, Cover Generator возвращает его без изменения.
+      location: $message.header#/correlation_id
+  schemas:
+    RpcError:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - message
+      properties:
+        status:
+          type: string
+          enum:
+          - error
+        message:
+          type: string
+    GenerateCoverLetterRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - user_id
+      - vacancy_id
+      properties:
+        type:
+          type: string
+          enum:
+          - get
+          description: Gateway передаёт get; обработчик Cover Generator это поле не проверяет, поэтому оно необязательно для потребителя
+        user_id:
+          type: integer
+        vacancy_id:
+          type: integer
+          minimum: 1
+    GenerateCoverLetterSuccess:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - user_id
+      - vacancy_id
+      - cover_letter
+      properties:
+        status:
+          type: string
+          enum:
+          - success
+        user_id:
+          type: integer
+        vacancy_id:
+          type: integer
+        cover_letter:
+          type: string
+    GenerateCoverLetterResult:
+      oneOf:
+      - $ref: '#/components/schemas/GenerateCoverLetterSuccess'
+      - $ref: '#/components/schemas/RpcError'
+  messages:
+    GenerateCoverLetter:
+      name: GenerateCoverLetter
+      title: Запрос генерации сопроводительного письма
+      contentType: application/json
+      correlationId:
+        $ref: '#/components/correlationIds/amqpCorrelationId'
+      payload:
+        $ref: '#/components/schemas/GenerateCoverLetterRequest'
+      examples:
+      - name: example
+        payload:
+          type: get
+          user_id: 1
+          vacancy_id: 1
+    GenerateCoverLetterResult:
+      name: GenerateCoverLetterResult
+      title: Результат генерации сопроводительного письма
+      contentType: application/json
+      correlationId:
+        $ref: '#/components/correlationIds/amqpCorrelationId'
+      payload:
+        $ref: '#/components/schemas/GenerateCoverLetterResult'
+      examples:
+      - name: example
+        payload:
+          status: success
+          user_id: 1
+          vacancy_id: 1
+          cover_letter: Здравствуйте! Меня заинтересовала ваша вакансия. Буду рад обсудить возможность сотрудничества
+x-services:
+  Gateway:
+    description: HTTP API Gateway. Принимает запрос на генерацию письма и организует RPC-вызов Cover Generator
+    operations:
+    - $ref: '#/operations/gatewayRequestsCoverLetter'
+    - $ref: '#/operations/gatewayReceivesCoverLetterResult'
+    x-actions:
+    - accept-cover-letter-request:
+        description: Получает user_id и vacancy_id через HTTP GET /cover_letter/
+    - publish-generation-command:
+        description: 'Отправляет JSON {type: get, user_id, vacancy_id}, correlation_id и reply_to.'
+    - wait-for-generation-result:
+        description: Ожидает ответ в собственной временной очереди и возвращает его вызывающей стороне
+  CoverGenerator:
+    description: Сервис генерации сопроводительных писем с использованием LLM и данных пользователя/вакансии
+    operations:
+    - $ref: '#/operations/coverGeneratorReceivesRequest'
+    - $ref: '#/operations/coverGeneratorRepliesToGateway'
+    x-actions:
+    - load-user-profile:
+        description: Получает данные пользователя из локальной заглушки get_user_data(user_id); отдельного User Service нет
+    - request-vacancy-data:
+        description: Запрашивает вакансию у Vacancies по RPC-контракту cover-generator-vacancies.asyncapi.yaml.
+    - generate-cover-letter:
+        description: Генерирует текст с помощью llama_cpp; при недоступности или ошибке модели использует fallback-текст
+    - publish-generation-result:
+        description: Возвращает status=success и cover_letter либо status=error и message; копирует correlation_id исходного запроса
+
