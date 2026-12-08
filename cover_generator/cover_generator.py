@@ -10,6 +10,10 @@ import uuid
 from typing import Optional, Dict
 from llama_cpp import Llama
 
+from opentelemetry import propagate
+from opentelemetry.trace import SpanKind, Status, StatusCode
+from tracing import tracer
+
 from download_model import download_model
 
 MODEL_PATH = os.getenv("LLM_MODEL_PATH", "/app/models/qwen3.5-4b-Q4_K_M.gguf")
@@ -35,96 +39,95 @@ async def generate_cover_letter(
     vacancy_data: str,
     llm: Llama
 ) -> str:
-
     fallback = (
         "Здравствуйте! Меня заинтересовала ваша вакансия. "
         "Мой профессиональный опыт и навыки соответствуют "
         "требованиям должности. Буду рад обсудить возможность "
         "сотрудничества на собеседовании."
     )
+    #span для генерации
+    with tracer.start_as_current_span(
+        "llm.generate_cover_letter",
+        attributes={
+            "llm.provider": "llama.cpp",
+            "llm.model.path": MODEL_PATH,
+        },
+    ) as span:
+        if llm is None:
+            span.set_attribute("llm.fallback.enabled", True)
+            span.set_attribute("app.result.status", "fallback")
+            span.set_attribute("llm.fallback.reason", "llm_unavailable")
+            return fallback
 
-    if llm is None:
-        return fallback
+        try:
+            messages = [
+                {
+                    "role": "system",
+                    "content": """
+                    Ты — профессиональный HR-копирайтер.
+                    Составь сопроводительное письмо на вакансию от лица самого разработчика.
+                    Требования:
+                    - Только русский язык.
+                    - От 3 до 5 предложений.
+                    - Деловой и естественный стиль.
+                    - Используй только информацию из входных данных.
+                    - Подчеркни соответствие кандидата вакансии.
+                    - Не выдумывай навыки и достижения.
+                    - Не упоминай возраст.
+                    - Не выводи рассуждения и анализ.
+                    - Не добавляй заголовки и пояснения.
+                    Верни только готовый текст письма.
+                    """,
+                },
+                {
+                    "role": "user",
+                    "content": f"""
+                    Данные соискателя:
+                    {user_data}
 
-    try:
-        messages = [
-            {
-                "role": "system",
-                "content": """
-                Ты — профессиональный HR-копирайтер.
+                    Данные вакансии:
+                    {vacancy_data}
 
-                Составь сопроводительное письмо на вакансию от лица самого разработчика.
+                    Составь краткое сопроводительное письмо.
+                    """,
+                },
+            ]
 
-                Требования:
-                - Только русский язык.
-                - От 3 до 5 предложений.
-                - Деловой и естественный стиль.
-                - Используй только информацию из входных данных.
-                - Подчеркни соответствие кандидата вакансии.
-                - Не выдумывай навыки и достижения.
-                - Не упоминай возраст.
-                - Не выводи рассуждения и анализ.
-                - Не добавляй заголовки и пояснения.
-
-                Верни только готовый текст письма.
-                                """
-                            },
-                            {
-                                "role": "user",
-                                "content": f"""
-                Данные соискателя:
-                {user_data}
-
-                Данные вакансии:
-                {vacancy_data}
-
-                Составь краткое сопроводительное письмо.
-                """
-            }
-        ]
-
-        response = await asyncio.to_thread(
-            llm.create_chat_completion,
-            messages=messages,
-            max_tokens=256,
-            temperature=0.3,
-            top_p=0.9,
-            repeat_penalty=1.1
-        )
-
-        cover_letter = (
-            response["choices"][0]["message"]["content"] or ""
-        ).strip()
-
-        #Удаление thinking, если есть
-        if "</think>" in cover_letter:
-            cover_letter = cover_letter.rsplit(
-                "</think>", 1
-            )[-1].strip()
-
-        if re.match(
-            r"(?is)^\s*(thinking process|analysis|reasoning)\s*[:\n]",
-            cover_letter
-        ):
-            raise ValueError(
-                "Model responded with reasoning"
+            response = await asyncio.to_thread(
+                llm.create_chat_completion,
+                messages=messages,
+                max_tokens=256,
+                temperature=0.3,
+                top_p=0.9,
+                repeat_penalty=1.1,
             )
+            cover_letter = (response["choices"][0]["message"]["content"] or "").strip()
 
-        cover_letter = re.sub(
-            r"^(сопроводительное письмо|вот сопроводительное письмо)\s*:\s*",
-            "",
-            cover_letter,
-            flags=re.IGNORECASE
-        ).strip()
+            if "</think>" in cover_letter:
+                cover_letter = cover_letter.rsplit("</think>", 1)[-1].strip()
+            if re.match(r"(?is)^\s*(thinking process|analysis|reasoning)\s*[:\n]", cover_letter):
+                raise ValueError("Model responded with reasoning")
+            cover_letter = re.sub(
+                r"^(сопроводительное письмо|вот сопроводительное письмо)\s*:\s*",
+                "",
+                cover_letter,
+                flags=re.IGNORECASE,
+            ).strip()
+            if not cover_letter:
+                raise ValueError("Пустой ответ модели")
 
-        if not cover_letter:
-            raise ValueError("Пустой ответ модели")
+            span.set_attribute("llm.fallback.enabled", False)
+            span.set_attribute("app.result.status", "success")
+            return cover_letter
 
-        return cover_letter
-
-    except Exception as e:
-        print(f"LLM generation error: {e}")
-        return fallback
+        except Exception as e:
+            print(f"LLM generation error: {e}")
+            span.record_exception(e)
+            span.set_status(Status(StatusCode.ERROR, str(e)))
+            span.set_attribute("llm.fallback.enabled", True)
+            span.set_attribute("llm.fallback.reason", type(e).__name__)
+            span.set_attribute("app.result.status", "fallback")
+            return fallback
 
 
 #Функция для получения данных о пользователе по id
@@ -189,15 +192,30 @@ async def _vacancies_rpc_listener():
 #Обработать возвращенный результат
 async def _handle_vacancies_rpc_response(message: IncomingMessage):
     correlation_id = message.correlation_id
-    if correlation_id and correlation_id in vacancies_rpc_response_waiters:
-        try:
-            body = json.loads(message.body.decode())
-            vacancies_rpc_response_waiters[correlation_id].set_result(body)
-        except Exception as e:
-            vacancies_rpc_response_waiters[correlation_id].set_exception(e)
-        finally:
-            if correlation_id in vacancies_rpc_response_waiters:
-                del vacancies_rpc_response_waiters[correlation_id]
+    #контекст
+    parent_context = propagate.extract(message.headers or {})
+    #span обработки ответа
+    with tracer.start_as_current_span(
+        "rabbitmq.reply.consume",
+        context=parent_context,
+        kind=SpanKind.CONSUMER,
+        attributes={
+            "messaging.system": "rabbitmq",
+            "messaging.destination.name": "cover_generator.vacancies_reply",
+            "messaging.message.conversation_id": correlation_id or "",
+        },
+    ) as span:
+        if correlation_id and correlation_id in vacancies_rpc_response_waiters:
+            try:
+                body = json.loads(message.body.decode())
+                span.set_attribute("app.result.status", body.get("status", "unknown") if isinstance(body, dict) else "invalid")
+                vacancies_rpc_response_waiters[correlation_id].set_result(body)
+            except Exception as e:
+                span.record_exception(e)
+                span.set_status(Status(StatusCode.ERROR, str(e)))
+                vacancies_rpc_response_waiters[correlation_id].set_exception(e)
+            finally:
+                vacancies_rpc_response_waiters.pop(correlation_id, None)
     await message.ack()
 
 
@@ -231,94 +249,88 @@ async def _get_vacancies_rpc_connection():
 
 #Получение данных вакансии по id
 async def get_vacancy_data(vacancy_id: int) -> str:
-    global vacancies_rpc_response_waiters
-    
     if not isinstance(vacancy_id, int) or vacancy_id <= 0:
-        return json.dumps({
-            "status": "error",
-            "message": "Bad id"
-        })
-    
-    try:
-        connection, channel = await _get_vacancies_rpc_connection()
+        return json.dumps({"status": "error", "message": "Bad id"})
 
-        #Будущее и id
-        correlation_id = str(uuid.uuid4())
-        response_future: asyncio.Future = asyncio.Future()
-        vacancies_rpc_response_waiters[correlation_id] = response_future
-        
-        #Отправка сообщения
-        payload = {
-            "type": "get_id",
-            "id": vacancy_id
-        }
-        
-        message = Message(
-            body=json.dumps(payload).encode(),
-            content_type="application/json",
-            correlation_id=correlation_id,
-            reply_to=vacancies_rpc_queue.name if vacancies_rpc_queue else "",
-            delivery_mode=2
-        )
-        
-        await channel.default_exchange.publish(
-            message,
-            routing_key='vacancies_queue'
-        )
-        
-        print(f" [COVER] Sent RPC request to vacancies: {payload}")
-        
-        #Ожидание ответа
-        try:
-            result = await asyncio.wait_for(response_future, timeout=5.0)
-            
-            #Извлечение данных вакансии
+    correlation_id = str(uuid.uuid4())
+    response_future: asyncio.Future = asyncio.get_running_loop().create_future()
+    vacancies_rpc_response_waiters[correlation_id] = response_future
+    payload = {"type": "get_id", "id": vacancy_id}
+
+    try:
+        _, channel = await _get_vacancies_rpc_connection()
+
+        #span отправки запроса и ожидания ответа
+        with tracer.start_as_current_span(
+            "vacancies.rpc.call",
+            kind=SpanKind.CLIENT,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": "vacancies_queue",
+                "messaging.rabbitmq.destination.routing_key": "vacancies_queue",
+                "messaging.message.conversation_id": correlation_id,
+                "rpc.system": "rabbitmq",
+            },
+        ) as span:
+            with tracer.start_as_current_span(
+                "rabbitmq.publish",
+                kind=SpanKind.PRODUCER,
+                attributes={
+                    "messaging.system": "rabbitmq",
+                    "messaging.destination.name": "vacancies_queue",
+                },
+            ):
+                request_headers = {}
+                propagate.inject(request_headers)
+                request_msg = Message(
+                    body=json.dumps(payload).encode(),
+                    content_type="application/json",
+                    correlation_id=correlation_id,
+                    reply_to=vacancies_rpc_queue.name if vacancies_rpc_queue else "",
+                    delivery_mode=2,
+                    headers=request_headers,
+                )
+                await channel.default_exchange.publish(request_msg, routing_key="vacancies_queue")
+
+            print(f" [COVER] Sent RPC request to vacancies: {payload}")
+            try:
+                result = await asyncio.wait_for(response_future, timeout=5.0)
+            except asyncio.TimeoutError as e:
+                span.record_exception(e)
+                span.set_status(Status(StatusCode.ERROR, "Vacancies RPC timed out"))
+                return json.dumps({"status": "error", "message": "Timeout error"})
+
             if not isinstance(result, dict):
+                error = f"Invalid response format from vacancies service: expected dict, got {type(result).__name__}"
+                span.set_attribute("app.result.status", "error")
+                span.set_status(Status(StatusCode.ERROR, error))
                 print(f" [COVER] Got unexpected response from vacancies: {result} (type: {type(result).__name__})")
-                return json.dumps({
-                    "status": "error",
-                    "message": f"Invalid response format from vacancies service: expected dict, got {type(result).__name__}"
-                })
-            
+                return json.dumps({"status": "error", "message": error})
+
             if result.get("status") == "success" and result.get("vacancies"):
                 vacancy = result["vacancies"]
-                if isinstance(vacancy, tuple):
+                if isinstance(vacancy, (tuple, list)):
                     vacancy = {
                         "id": vacancy[0],
                         "name": vacancy[1],
                         "description": vacancy[2],
-                        "yoe": vacancy[3]
+                        "yoe": vacancy[3] if len(vacancy) > 3 else None,
                     }
-                elif isinstance(vacancy, list):
-                    vacancy = {
-                        "id": vacancy[0],
-                        "name": vacancy[1],
-                        "description": vacancy[2],
-                        "yoe": vacancy[3] if len(vacancy) > 3 else None
-                    }
+                span.set_attribute("app.result.status", "success")
                 print(f" [COVER] Got reply from vacancies: {vacancy}")
                 return json.dumps(vacancy)
-            else:
-                print(f" [COVER] Got reply from vacancies: NOT FOUND")
-                return json.dumps({
-                    "status": "error",
-                    "message": result.get("message", "Vacancy not found"),
-                })
-                
-        except asyncio.TimeoutError:
-            if correlation_id in vacancies_rpc_response_waiters:
-                del vacancies_rpc_response_waiters[correlation_id]
-            return json.dumps({
-                "status": "error",
-                "message": "Timeout error"
-            })
-            
+
+            error_message = result.get("message", "Vacancy not found")
+            span.set_attribute("app.result.status", "error")
+            span.set_status(Status(StatusCode.ERROR, error_message))
+            print(" [COVER] Got reply from vacancies: NOT FOUND")
+            return json.dumps({"status": "error", "message": error_message})
+
     except Exception as e:
         print(f" [COVER] Error getting vacancy data: {e}")
-        return json.dumps({
-            "status": "error",
-            "message": str(e)
-        })
+        return json.dumps({"status": "error", "message": str(e)})
+    finally:
+        vacancies_rpc_response_waiters.pop(correlation_id, None)
 
 
 #Обработка входящего запроса на генерацию
@@ -369,26 +381,50 @@ async def process_cover_request(message: aio_pika.IncomingMessage, channel: Abst
 #Обработка входящего сообщения и ответ на него
 async def on_message(message: aio_pika.IncomingMessage, channel: AbstractRobustChannel, llm: Llama):
     print(f" [COVER] Received: {message.body.decode()}")
-    
+    #контекст
+    parent_context = propagate.extract(message.headers or {})
+    #span отправки запроса и ожидания ответа
     try:
-        #Обработка
-        response_body = await process_cover_request(message, channel, llm)
-        
-        #Отправка ответа
-        if message.reply_to:
-            response_msg = Message(
-                body=json.dumps(response_body).encode(),
-                correlation_id=message.correlation_id,
-                delivery_mode=2
-            )
-            await channel.default_exchange.publish(
-                response_msg,
-                routing_key=message.reply_to
-            )
-            print(f" [COVER] Sent response to {message.reply_to}")
-        
+        with tracer.start_as_current_span(
+            "cover_generator.process_request",
+            context=parent_context,
+            kind=SpanKind.CONSUMER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": "cover_generator_queue",
+                "messaging.message.conversation_id": message.correlation_id or "",
+            },
+        ) as span:
+            response_body = await process_cover_request(message, channel, llm)
+            if isinstance(response_body, dict):
+                if response_body.get("vacancy_id") is not None:
+                    span.set_attribute("app.vacancy.id", str(response_body["vacancy_id"]))
+                span.set_attribute("app.result.status", response_body.get("status", "unknown"))
+                if response_body.get("status") == "error":
+                    span.set_status(Status(StatusCode.ERROR, response_body.get("message", "request failed")))
+
+            if message.reply_to:
+                with tracer.start_as_current_span(
+                    "rabbitmq.reply.publish",
+                    kind=SpanKind.PRODUCER,
+                    attributes={
+                        "messaging.system": "rabbitmq",
+                        "messaging.destination.name": message.reply_to,
+                    },
+                ):
+                    response_headers = {}
+                    propagate.inject(response_headers)
+                    response_msg = Message(
+                        body=json.dumps(response_body).encode(),
+                        correlation_id=message.correlation_id,
+                        delivery_mode=2,
+                        headers=response_headers,
+                    )
+                    await channel.default_exchange.publish(response_msg, routing_key=message.reply_to)
+                print(f" [COVER] Sent response to {message.reply_to}")
+
         await message.ack()
-        
+
     except Exception as e:
         print(f" [COVER] Error processing message: {e}")
         await message.nack(requeue=False)
