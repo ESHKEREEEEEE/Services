@@ -6,6 +6,11 @@ import json
 import sys
 import os
 
+from opentelemetry import propagate
+from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor
+from tracing import tracer
+
 from database import init_db, post_vacancy, put_vacancy, get_vacancies_by_yoe, get_vacancy_by_id
 
 DB_FILE = "vacancies.db"
@@ -144,34 +149,60 @@ async def process_vacancy_request(message: aio_pika.IncomingMessage, channel: Ab
 
 #Обработка входящего сообщения и ответ на него
 async def on_message(message: aio_pika.IncomingMessage, channel: AbstractRobustChannel):
-    """Handle incoming message with RPC response"""
     print(f" [VACANCIES] Received: {message.body.decode()}")
-    
+    #Извлечение контекста
+    parent_context = propagate.extract(message.headers or {})
+
     try:
-        #Обработка
-        response_body = await process_vacancy_request(message, channel)
-        
-        #Отправка ответа
-        if message.reply_to:
-            response_msg = Message(
-                body=json.dumps(response_body).encode(),
-                correlation_id=message.correlation_id,
-                delivery_mode=2
-            )
-            await channel.default_exchange.publish(
-                response_msg,
-                routing_key=message.reply_to
-            )
-            print(f" [VACANCIES] Sent response to {message.reply_to}")
-        
+        #span обработки запроса
+        with tracer.start_as_current_span(
+            "vacancies.process_request",
+            context=parent_context,
+            kind=SpanKind.CONSUMER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": "vacancies_queue",
+                "messaging.message.conversation_id": message.correlation_id or "",
+            },
+        ) as span:
+            response_body = await process_vacancy_request(message, channel)
+            if isinstance(response_body, dict) and response_body.get("status") == "error":
+                span.set_attribute("app.result.status", "error")
+                span.set_status(Status(StatusCode.ERROR, response_body.get("message", "request failed")))
+            else:
+                span.set_attribute("app.result.status", "success")
+            
+            if message.reply_to:
+                #span для отправки ответа
+                with tracer.start_as_current_span(
+                    "rabbitmq.reply.publish",
+                    kind=SpanKind.PRODUCER,
+                    attributes={
+                        "messaging.system": "rabbitmq",
+                        "messaging.destination.name": message.reply_to,
+                    },
+                ):
+                    response_headers = {}
+                    propagate.inject(response_headers)
+                    response_msg = Message(
+                        body=json.dumps(response_body).encode(),
+                        correlation_id=message.correlation_id,
+                        delivery_mode=2,
+                        headers=response_headers,
+                    )
+                    await channel.default_exchange.publish(response_msg, routing_key=message.reply_to)
+                print(f" [VACANCIES] Sent response to {message.reply_to}")
+
         await message.ack()
-        
+
     except Exception as e:
         print(f" [VACANCIES] Error processing message: {e}")
         await message.nack(requeue=False)
 
 
 async def main():
+    #Автоматическое инструментирование для SQLite
+    SQLite3Instrumentor().instrument()
     connection: AbstractRobustConnection = None
     
     try:
