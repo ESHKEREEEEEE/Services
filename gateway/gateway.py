@@ -9,6 +9,11 @@ import uuid
 import asyncio
 from typing import Optional, Dict
 
+from opentelemetry import propagate
+from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from tracing import tracer
+
 #Pydantic модель для вакансии
 class Vacancy(BaseModel):
     #Название вакансии
@@ -58,48 +63,90 @@ class RPCGateway:
             async for message in queue_iter:
                 await self._handle_response(message)
 
-    #Обработка ответа
+    #Обработка ответа с трассировкой
     async def _handle_response(self, message: IncomingMessage):
         correlation_id = message.correlation_id
-        if correlation_id and correlation_id in self.response_waiters:
-            try:
-                body = json.loads(message.body.decode())
-                self.response_waiters[correlation_id].set_result(body)
-            except Exception as e:
-                self.response_waiters[correlation_id].set_exception(e)
-            finally:
-                if correlation_id in self.response_waiters:
-                    del self.response_waiters[correlation_id]
+        #Контекст трассировки
+        parent_context = propagate.extract(message.headers or {})
+        with tracer.start_as_current_span(
+            "rabbitmq.reply.consume",
+            context=parent_context,
+            kind=SpanKind.CONSUMER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": "gateway.reply_queue",
+                "messaging.message.conversation_id": correlation_id or "",
+            },
+        ) as span:
+            if correlation_id and correlation_id in self.response_waiters:
+                try:
+                    body = json.loads(message.body.decode())
+                    if isinstance(body, dict) and body.get("status") == "error":
+                        span.set_attribute("app.result.status", "error")
+                        span.set_status(Status(StatusCode.ERROR, body.get("message", "RPC returned an error")))
+                    else:
+                        span.set_attribute("app.result.status", "success")
+                    self.response_waiters[correlation_id].set_result(body)
+                except Exception as e:
+                    span.record_exception(e)
+                    span.set_status(Status(StatusCode.ERROR, str(e)))
+                    self.response_waiters[correlation_id].set_exception(e)
+                finally:
+                    self.response_waiters.pop(correlation_id, None)
         await message.ack()
 
     #Отправка RPC запроса
     async def send_rpc_request(self, routing_key: str, payload: dict, timeout: float = 5.0) -> dict:
-
         correlation_id = str(uuid.uuid4())
-        response_future: asyncio.Future = asyncio.Future()
-        
+        response_future: asyncio.Future = asyncio.get_running_loop().create_future()
         self.response_waiters[correlation_id] = response_future
-        
-        message = Message(
-            body=json.dumps(payload).encode(),
-            content_type="application/json",
-            correlation_id=correlation_id,
-            reply_to=self.rpc_queue.name,
-            delivery_mode=2
-        )
-        
-        await self.channel.default_exchange.publish(
-            message,
-            routing_key=routing_key
-        )
-        
-        print(f" [GATEWAY] Sent to {routing_key}: {payload}")
-        
-        try:
-            result = await asyncio.wait_for(response_future, timeout=timeout)
-            return result
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"RPC request to {routing_key} timed out after {timeout}s")
+        #Span отправки
+        with tracer.start_as_current_span(
+            "rabbitmq.rpc.call",
+            kind=SpanKind.CLIENT,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": routing_key,
+                "messaging.rabbitmq.destination.routing_key": routing_key,
+                "messaging.message.conversation_id": correlation_id,
+                "rpc.system": "rabbitmq",
+            },
+        ) as span:
+            try:
+                with tracer.start_as_current_span(
+                    "rabbitmq.publish",
+                    kind=SpanKind.PRODUCER,
+                    attributes={
+                        "messaging.system": "rabbitmq",
+                        "messaging.destination.name": routing_key,
+                    },
+                ):
+                    headers = {}
+                    propagate.inject(headers)
+                    message = Message(
+                        body=json.dumps(payload).encode(),
+                        content_type="application/json",
+                        correlation_id=correlation_id,
+                        reply_to=self.rpc_queue.name,
+                        delivery_mode=2,
+                        headers=headers,
+                    )
+                    await self.channel.default_exchange.publish(message, routing_key=routing_key)
+
+                print(f" [GATEWAY] Sent to {routing_key}: {payload}")
+                result = await asyncio.wait_for(response_future, timeout=timeout)
+                if isinstance(result, dict) and result.get("status") == "error":
+                    span.set_attribute("app.result.status", "error")
+                    span.set_status(Status(StatusCode.ERROR, result.get("message", "RPC returned an error")))
+                else:
+                    span.set_attribute("app.result.status", "success")
+                return result
+            except asyncio.TimeoutError as e:
+                span.record_exception(e)
+                span.set_status(Status(StatusCode.ERROR, str(e)))
+                raise TimeoutError(f"RPC request to {routing_key} timed out after {timeout}s") from e
+            finally:
+                self.response_waiters.pop(correlation_id, None)
 
     async def close(self):
         if self._listener_task:
@@ -125,6 +172,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+#Автоматическое инструментирование для FastAPI
+FastAPIInstrumentor.instrument_app(app)
 
 
 @app.post("/vacancies/")
